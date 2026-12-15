@@ -49,7 +49,9 @@ def _matching_size(adj, left, right):
     """Maximum bipartite matching (Kuhn), augmenting from the smaller side."""
     if left.bit_count() > right.bit_count():
         left, right = right, left
-    nbrs = {}
+    # Vertex labels are < 40, so plain lists indexed by label beat dicts;
+    # `seen` is a stamp array so each augmenting search is O(1) to reset.
+    nbrs = [None] * 40
     verts = []
     m = left
     while m:
@@ -65,22 +67,23 @@ def _matching_size(adj, left, right):
         nbrs[v] = lst
         verts.append(v)
     verts.sort(key=lambda v: len(nbrs[v]))
-    match_r = {}  # right vertex -> left vertex
-    seen = set()
+    match_r = [-1] * 40  # right vertex -> left vertex
+    seen = [0] * 40
+    stamp = 0
 
     def augment(v):
         for u in nbrs[v]:
-            if u in seen:
+            if seen[u] == stamp:
                 continue
-            seen.add(u)
-            if u not in match_r or augment(match_r[u]):
+            seen[u] = stamp
+            if match_r[u] < 0 or augment(match_r[u]):
                 match_r[u] = v
                 return True
         return False
 
     size = 0
     for v in verts:
-        seen.clear()
+        stamp += 1
         if augment(v):
             size += 1
     return size
@@ -92,6 +95,7 @@ def _max_clique(comp, k):
     # non[v]: the non-neighbours of v (excluding v); a colour class
     # keeps only these after taking v.
     non = [full ^ comp[v] ^ (1 << v) for v in range(k)]
+    bits = [1 << v for v in range(k)]
     best = 0
 
     def expand(rsize, cand):
@@ -111,10 +115,9 @@ def _max_clique(comp, k):
                 b = avail & -avail
                 v = b.bit_length() - 1
                 append(v | base)
-                p &= ~b
+                p ^= b  # b is in p
                 avail &= non[v]
-        for i in range(len(packed) - 1, -1, -1):
-            code = packed[i]
+        for code in reversed(packed):
             if rsize + (code >> 6) <= best:
                 return
             v = code & 63
@@ -123,16 +126,19 @@ def _max_clique(comp, k):
                 expand(rsize + 1, new_cand)
             elif rsize + 1 > best:
                 best = rsize + 1
-            cand &= ~(1 << v)
+            cand ^= bits[v]  # v is still in cand
 
     if k:
         # Cheap greedy clique first, so the colouring bound prunes from
         # the very first branch: scan vertices, keep each one that is
-        # adjacent to everything kept so far.
+        # adjacent to everything kept so far.  Plain index order: the
+        # caller already relabels sparse irregular components
+        # degree-ascending (highest complement degree first), and on
+        # dense/regular components the sort cost more than it saved
+        # (measured 2026-12-15, incl. permuted labels).
         cand = full
         greedy = 0
-        order = sorted(range(k), key=lambda v: -comp[v].bit_count())
-        for v in order:
+        for v in range(k):
             if (cand >> v) & 1:
                 greedy += 1
                 cand &= comp[v]
@@ -163,12 +169,16 @@ def _solve_component(adj, mask, bip):
     # lowest-degree vertices of this graph first (highest degree in the
     # complement) tightens the bound on sparse, irregular graphs.  On
     # dense or regular graphs it only costs the relabelling, so skip it.
+    relabelled = False
     if sum(degs) <= 13 * k and min(degs) < max(degs):
         verts = [v for _, v in sorted(zip(degs, verts))]
-    if verts == list(range(k)):
+        relabelled = True
+    if not relabelled and mask == full:
         comp = [full & ~adj[v] & ~(1 << v) for v in range(k)]
     else:
-        pos = {v: i for i, v in enumerate(verts)}
+        pos = [0] * 40  # labels are < 40; list beats dict here
+        for i, v in enumerate(verts):
+            pos[v] = i
         comp = []
         for i, v in enumerate(verts):
             nb = adj[v] & mask
@@ -228,12 +238,13 @@ def main():
         names = os.listdir("/input")
     except OSError:
         return  # no input mounted (run gate): exit quietly
-    inputs = sorted(name for name in names if name.endswith(".in"))
-    if not inputs:
-        inputs = sorted(names)
-    if not inputs:
-        return
-    name = inputs[0]
+    # The rules put exactly one file in /input; min() keeps the old
+    # sorted-first choice without sorting.
+    name = min((n for n in names if n.endswith(".in")), default=None)
+    if name is None:
+        if not names:
+            return
+        name = min(names)
     with open("/input/" + name, "rb") as fh:
         data = fh.read()
     nums = list(map(int, data.split()))
@@ -246,16 +257,21 @@ def main():
             m = nums[idx + 1]
             idx += 2
             adj = [0] * n
-            for _ in range(m):
-                u = nums[idx]
-                v = nums[idx + 1]
-                idx += 2
+            # Slice + strided zip beats index arithmetic in the edge
+            # loop (measured ~15% of parse+build, sparse and dense).
+            seg = nums[idx:idx + 2 * m]
+            idx += 2 * m
+            for u, v in zip(seg[0::2], seg[1::2]):
                 adj[u] |= bits[v]
                 adj[v] |= bits[u]
             answers.append(str(solve_graph(n, adj)))
     out_name = (name[:-3] if name.endswith(".in") else name) + ".out"
-    os.makedirs("/output", exist_ok=True)
-    with open("/output/" + out_name, "w") as fh:
+    try:
+        fh = open("/output/" + out_name, "w")
+    except FileNotFoundError:
+        os.makedirs("/output", exist_ok=True)
+        fh = open("/output/" + out_name, "w")
+    with fh:
         if answers:
             fh.write("\n".join(answers) + "\n")
 
