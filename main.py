@@ -13,6 +13,8 @@ leaf reductions, connected-component splitting, and a bipartite fast path
 
 import os
 
+_BITS = tuple(1 << i for i in range(40))
+
 
 def _components(adj, mask):
     """Connected components of the induced subgraph, each as
@@ -94,8 +96,8 @@ def _max_clique(comp, k):
     full = (1 << k) - 1
     # non[v]: the non-neighbours of v (excluding v); a colour class
     # keeps only these after taking v.
-    non = [full ^ comp[v] ^ (1 << v) for v in range(k)]
-    bits = [1 << v for v in range(k)]
+    non = [full ^ c ^ b for c, b in zip(comp, _BITS)]
+    bits = _BITS
     best = 0
 
     def expand(rsize, cand):
@@ -105,11 +107,10 @@ def _max_clique(comp, k):
         # through that vertex or earlier ones.
         packed = []
         append = packed.append
-        colour = 0
+        base = 0
         p = cand
         while p:
-            colour += 1
-            base = colour << 6
+            base += 64
             avail = p
             while avail:
                 b = avail & -avail
@@ -117,15 +118,24 @@ def _max_clique(comp, k):
                 append(v | base)
                 p ^= b  # b is in p
                 avail &= non[v]
-        for code in reversed(packed):
-            if rsize + (code >> 6) <= best:
+        # code < prune_below  <=>  rsize + colour(code) <= best
+        prune_below = (best - rsize + 1) << 6
+        seen_best = best
+        while packed:
+            code = packed.pop()
+            if code < prune_below:
                 return
             v = code & 63
             new_cand = cand & comp[v]
             if new_cand:
                 expand(rsize + 1, new_cand)
+                if best != seen_best:
+                    seen_best = best
+                    prune_below = (best - rsize + 1) << 6
             elif rsize + 1 > best:
                 best = rsize + 1
+                seen_best = best
+                prune_below = (best - rsize + 1) << 6
             cand ^= bits[v]  # v is still in cand
 
     if k:
@@ -156,12 +166,21 @@ def _solve_component(adj, mask, bip):
         return _matching_size(adj, bip[0], bip[1])
     verts = []
     degs = []
+    deg_sum = 0
+    deg_min = 40
+    deg_max = 0
     m = mask
     while m:
         b = m & -m
         v = b.bit_length() - 1
+        d = (adj[v] & mask).bit_count()
         verts.append(v)
-        degs.append((adj[v] & mask).bit_count())
+        degs.append(d)
+        deg_sum += d
+        if d < deg_min:
+            deg_min = d
+        if d > deg_max:
+            deg_max = d
         m ^= b
     k = len(verts)
     full = (1 << k) - 1
@@ -169,8 +188,10 @@ def _solve_component(adj, mask, bip):
     # lowest-degree vertices of this graph first (highest degree in the
     # complement) tightens the bound on sparse, irregular graphs.  On
     # dense or regular graphs it only costs the relabelling, so skip it.
+    # Threshold avg degree 10 (was 13): at 10-13 relabelling measured
+    # net-negative (G30, planted; 2026-12-17), below 10 it still wins big.
     relabelled = False
-    if sum(degs) <= 13 * k and min(degs) < max(degs):
+    if deg_sum <= 10 * k and deg_min < deg_max:
         verts = [v for _, v in sorted(zip(degs, verts))]
         relabelled = True
     if not relabelled and mask == full:
@@ -198,7 +219,7 @@ def solve_graph(n, adj):
     # Reductions: isolated vertices are never needed; for a leaf edge
     # (leaf, u) some minimum cover contains u, so take u and drop both.
     # Most hard graphs have minimum degree >= 2 and skip this entirely.
-    if n and min(adj[v].bit_count() for v in range(n)) <= 1:
+    if n and any(adj[v].bit_count() <= 1 for v in range(n)):
         mask, cover = _reduce(adj, mask)
     if not mask:
         return cover
@@ -249,7 +270,7 @@ def main():
         data = fh.read()
     nums = list(map(int, data.split()))
     answers = []
-    bits = [1 << i for i in range(40)]
+    bits = _BITS
     if nums:
         idx = 1
         for _ in range(nums[0]):
@@ -257,11 +278,12 @@ def main():
             m = nums[idx + 1]
             idx += 2
             adj = [0] * n
-            # Slice + strided zip beats index arithmetic in the edge
-            # loop (measured ~15% of parse+build, sparse and dense).
+            # Slice + zip(it, it) beats index arithmetic and strided
+            # slices in the edge loop (measured 2026-12-17).
             seg = nums[idx:idx + 2 * m]
             idx += 2 * m
-            for u, v in zip(seg[0::2], seg[1::2]):
+            it = iter(seg)
+            for u, v in zip(it, it):
                 adj[u] |= bits[v]
                 adj[v] |= bits[u]
             answers.append(str(solve_graph(n, adj)))
